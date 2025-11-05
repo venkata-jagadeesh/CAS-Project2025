@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+
+import os
+import sys
+import socket
+import json
+import csv
+import logging
+import zipfile
+import tempfile
+from datetime import datetime
+from ipaddress import ip_network
+from azure.identity import EnvironmentCredential
+from azure.storage.blob import BlobServiceClient
+import boto3
+
+logging.basicConfig(level=logging.INFO)
+
+def prompt_env_vars(provider):
+    env = {}
+    if provider == "azure":
+        env["AZURE_TENANT_ID"] = input("Enter AZURE_TENANT_ID: ").strip()
+        env["AZURE_CLIENT_ID"] = input("Enter AZURE_CLIENT_ID: ").strip()
+        env["AZURE_CLIENT_SECRET"] = input("Enter AZURE_CLIENT_SECRET: ").strip()
+    elif provider == "aws":
+        env["AWS_ACCESS_KEY_ID"] = input("Enter AWS_ACCESS_KEY_ID: ").strip()
+        env["AWS_SECRET_ACCESS_KEY"] = input("Enter AWS_SECRET_ACCESS_KEY: ").strip()
+        env["AWS_DEFAULT_REGION"] = input("Enter AWS_DEFAULT_REGION: ").strip()
+    else:
+        logging.error("Unsupported provider.")
+        sys.exit(1)
+
+    missing = [k for k, v in env.items() if not v]
+    if missing:
+        logging.error(f"Missing values: {', '.join(missing)}")
+        sys.exit(1)
+
+    for k, v in env.items():
+        os.environ[k] = v
+
+def get_reachable_hosts(cidr):
+    reachable = []
+    for ip in ip_network(cidr).hosts():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(0.5)
+        result = sock.connect_ex((str(ip), 22))
+        if result == 0:
+            reachable.append(str(ip))
+        sock.close()
+    return reachable
+
+def resolve_hostname(ip):
+    try:
+        return socket.gethostbyaddr(ip)[0]
+    except socket.herror:
+        return "unknown"
+
+def prompt_host_selection(hosts):
+    print("\nReachable Hosts:")
+    for idx, ip in enumerate(hosts, start=1):
+        print(f"{idx}. {ip}")
+    selection = input("Enter host numbers to migrate (e.g. 1,3) or 'all': ").strip()
+    if selection.lower() == "all":
+        return hosts
+    else:
+        try:
+            indices = [int(i.strip()) - 1 for i in selection.split(",")]
+            return [hosts[i] for i in indices if 0 <= i < len(hosts)]
+        except Exception:
+            logging.error("Invalid selection format.")
+            sys.exit(1)
+
+def prompt_source_paths():
+    paths = input("Enter comma-separated source paths to migrate (e.g. /var/log/messages,/tmp): ").strip()
+    return [p.strip() for p in paths.split(",") if p.strip()]
+
+def zip_paths(paths, hostname):
+    timestamp = datetime.utcnow().strftime("%Y%m%d%H%M%S")
+    zip_name = f"{hostname}_{timestamp}.zip"
+    zip_path = os.path.join(tempfile.gettempdir(), zip_name)
+
+    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
+        for path in paths:
+            if os.path.exists(path):
+                if os.path.isdir(path):
+                    for root, _, files in os.walk(path):
+                        for file in files:
+                            full_path = os.path.join(root, file)
+                            arcname = os.path.relpath(full_path, start=path)
+                            zipf.write(full_path, arcname=os.path.join(os.path.basename(path), arcname))
+                else:
+                    zipf.write(path, os.path.basename(path))
+            else:
+                logging.warning(f"Path not found: {path}")
+    return zip_path, zip_name
+
+def upload_to_azure_zip(zip_path, zip_name, container_url, container_name, metadata):
+    credential = EnvironmentCredential()
+    blob_service_client = BlobServiceClient(account_url=container_url, credential=credential)
+    container_client = blob_service_client.get_container_client(container_name)
+    with open(zip_path, "rb") as data:
+        container_client.upload_blob(name=zip_name, data=data, overwrite=True, metadata=metadata)
+    return f"{container_url}/{container_name}/{zip_name}"
+
+def upload_to_aws_zip(zip_path, zip_name, bucket_name, metadata):
+    session = boto3.Session()
+    s3 = session.client("s3")
+    with open(zip_path, "rb") as data:
+        s3.put_object(Bucket=bucket_name, Key=zip_name, Body=data, Metadata=metadata)
+    return f"s3://{bucket_name}/{zip_name}"
+
+def main():
+    print("\n🔐 Secure Migration CLI")
+    provider = input("Choose provider (aws/azure): ").strip().lower()
+    prompt_env_vars(provider)
+
+    if provider == "azure":
+        container_url = input("Enter Azure Blob account URL (e.g. https://acct.blob.core.windows.net): ").strip()
+        container_name = input("Enter container name: ").strip()
+    elif provider == "aws":
+        bucket_name = input("Enter AWS S3 bucket name: ").strip()
+
+    cidr = input("Enter CIDR block to scan (e.g. 192.168.1.0/28): ").strip()
+    reachable_hosts = get_reachable_hosts(cidr)
+
+    if not reachable_hosts:
+        print("No reachable hosts found.")
+        sys.exit(0)
+
+    selected_hosts = prompt_host_selection(reachable_hosts)
+    source_paths = prompt_source_paths()
+
+    audit_log = []
+    for ip in selected_hosts:
+        hostname = resolve_hostname(ip)
+        zip_path, zip_name = zip_paths(source_paths, hostname)
+        metadata = {
+            "hostname": hostname,
+            "timestamp": datetime.utcnow().isoformat(),
+            "source": ",".join(source_paths)
+        }
+
+        try:
+            if provider == "azure":
+                dest = upload_to_azure_zip(zip_path, zip_name, container_url, container_name, metadata)
+            else:
+                dest = upload_to_aws_zip(zip_path, zip_name, bucket_name, metadata)
+            status = "success"
+        except Exception as e:
+            logging.error(f"Upload failed for {zip_name}: {e}")
+            dest = ""
+            status = "failed"
+
+        audit_log.append({
+            "ip": ip,
+            "hostname": hostname,
+            "provider": provider,
+            "zip_file": zip_name,
+            "destination": dest,
+            "status": status,
+            "timestamp": datetime.utcnow().isoformat()
+        })
+
+        try:
+            os.remove(zip_path)
+        except Exception as e:
+            logging.warning(f"Failed to clean up zip file: {e}")
+
+    with open("migration_audit_log.json", "w") as jsonfile:
+        json.dump(audit_log, jsonfile, indent=2)
+
+    with open("migration_audit_log.csv", "w", newline="") as csvfile:
+        writer = csv.DictWriter(csvfile, fieldnames=audit_log[0].keys())
+        writer.writeheader()
+        writer.writerows(audit_log)
+
+    print("\n✅ Migration complete. Audit logs saved as:")
+    print("  - migration_audit_log.json")
+    print("  - migration_audit_log.csv")
+
+if __name__ == "__main__":
+    main()
